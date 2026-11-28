@@ -12,12 +12,13 @@ with a key kept there, and nothing secret is logged or put into an error.
 
 | Path | What |
 | --- | --- |
-| `crates/nimbra-core` | The engine. `mail.rs` is the model and the `Provider` interface; `gmail.rs`, `microsoft.rs`, `imap_mail.rs`, `smtp.rs` and `tls.rs` the providers; `store.rs` the encrypted store and `listing.rs` the mailboxes kept in it (rows, change-feed sync, All inboxes, the Split Inbox, labels); `snooze.rs`, `outbox.rs`, `sending.rs`, `scheduled.rs` and `leaving.rs` snooze, the offline queue and sending; `composing.rs` the HTML sent and replies; `bimi.rs` brand logos for senders that pass DMARC; `settings.rs` the preferences both apps share; `accounts.rs`, `notifying.rs`, `watching.rs` and `contacts.rs` accounts, notifications and the badge, live updates and address suggestions; `oauth.rs` a sign-in that comes back to an app's own redirect; `paths.rs` where an app other than the Mac's keeps its files. Its `lib.rs` lists them all. |
+| `crates/nimbra-core` | The engine: the mail model and the `Provider` interface (`mail.rs`), the providers (Gmail, Microsoft, IMAP and SMTP), the encrypted store and the mailboxes kept in it, sending, snooze, signatures, contacts and the shared preferences. Its `lib.rs` lists every module with what it does. |
 | `crates/nimbra-ffi` | The engine for Swift, through [UniFFI](https://mozilla.github.io/uniffi-rs): one `Engine` object, a `SecretStore` the app implements, and a few free functions. |
 | `Package.swift`, `Sources/NimbraCore` | The Swift package iOS uses: the generated Swift API (kept in git, never edited by hand) over `NimbraFFI.xcframework`. |
 | `scripts/build-ios-core.sh` | Builds the XCFramework (iPhone and Apple silicon simulator) and generates the Swift API. |
 | `scripts/release` | Releases a version: checks, the XCFramework zip, `Package.swift`, the tag and the GitHub Release. |
 | `docs/testing.md` | The live IMAP and SMTP tests against local servers. |
+| `docs/swift.md` | The engine in Swift: setting it up in the app, and every call by area. |
 | `CHANGELOG.md`, `docs/releasing.md` | What changed in each version, and how a release is made. |
 
 ## Checking a change
@@ -41,56 +42,14 @@ committing there), and `status` says which one is in use.
 `Cargo.toml`:
 
 ```toml
-nimbra-core = { git = "https://github.com/nimbra-mail/core", tag = "v0.1.7" }
+nimbra-core = { git = "https://github.com/nimbra-mail/core", tag = "v<version>" }
 ```
 
 The app brings the modules in by name (`use nimbra_core::{mail, gmail, …}`), so its code reads `crate::mail` as
 before. The `test-support` feature gives the app's own tests temporary stores. The Mac app keeps its folders where
 they have always been (`~/Library/Application Support/Nimbra`).
 
-**iOS** ([ios](https://github.com/nimbra-mail/ios)) depends on the Swift package by this repo's URL, in
-`project.yml`; SwiftPM takes the release's XCFramework by URL and checksum, without building Rust:
-
-```yaml
-packages:
-  NimbraCore:
-    url: https://github.com/nimbra-mail/core
-    exactVersion: 0.1.7
-```
-
-In Swift:
-
-```swift
-import NimbraCore
-
-let engine = try Engine(
-    config: EngineConfig(googleClientId: googleId, googleClientSecret: nil, microsoftClientId: microsoftId),
-    dataDir: applicationSupport.path,   // the app's own folders: there is no default
-    cacheDir: caches.path,
-    secrets: KeychainSecretStore()      // the app's Keychain, after first unlock, this device only
-)
-```
-
-Every `Engine` method blocks (network, disk or Keychain): call it from a background task, never the main actor.
-The generated types are `Sendable`. Sign-in runs in `ASWebAuthenticationSession`: `beginGoogleSignIn` (or
-`beginMicrosoftSignIn`) gives the authorize URL (PKCE) for the app's custom-scheme redirect, and
-`finishGoogleSignIn` takes the address the session came back to. An iOS Google client has no secret, and client
-ids are passed in, never built in.
-
-The Swift API, by area (each `Engine` method says in its doc whether it goes to the network):
-
-| Area | Calls |
-| --- | --- |
-| Setup | `Engine(config:dataDir:cacheDir:secrets:)`, `flush`, `useDnsResolver` (MX and TXT lookups through the system on iOS), `coreVersion` |
-| Accounts | `accounts`, `setDefaultAccount`, `moveAccount`, `accountPhoto`, `keptAccountPhoto`, `begin`/`finishGoogleSignIn`, `begin`/`finishMicrosoftSignIn`, `cancelSignIn`, `knownServers`, `discoverServers`, `addImapAccount`, `updateImapPassword`, `removeAccount`, `isEmailAddress` |
-| Mailboxes | `mailboxes`, `cachedThreads`, `refreshMailbox`, `loadMore`, `cachedAllInboxes`, `allInboxes`, `cachedEveryMailbox`, `everyMailbox`, `search`, `labels`, `counts`, `cachedCounts` |
-| Reading | `readThread`, `cachedThread`, `brandLogo`, `downloadAttachment`, `fetchRemoteImage`, `parseMailto`, `unsubscribeAction` |
-| Actions | `apply` (queued when offline), `undoAction`, `moveToInbox`, `moveToLabel`, `relabel`, label CRUD, `deleteThread`, `blockSender`, `unblockSender`, `blockedSenders` |
-| Snooze | `snooze`, `snoozed`, `unsnooze`, `wakeDue`, `snoozeTimes`, `parseTime`, `dayTime` |
-| Writing | `startAnswer`, `messageHtml`, `splitDraftHtml`, `textToHtml`, `saveDraft`, `saveToDrafts`, `draftForThread`, `deleteDraft`, `queueSend` then `OutgoingSend.deliver`/`undo`, `unsent`, `catchUp`, `scheduleSend`, `scheduledSends`, `cancelScheduled`, `sendDue`, `sendLaterTimes`, `suggestContacts`, `learnContacts` |
-| Signatures | `signatures`, `addSignature`, `updateSignature`, `deleteSignature`, `setDefaultSignature` |
-| Preferences | `preferences`, `setPreferences` (the shared `Settings`), `clearKeptMail` |
-| Staying current | `checkForChanges` (what to notify about), `watch` (`ChangeWatch`), `checkIntervalSeconds`, `pendingWork` (the next deadline for a timer or background task), `badgeCount`, `markReadAfterMs` |
+**iOS** ([ios](https://github.com/nimbra-mail/ios)) depends on the Swift package by this repo's URL and an exact version; SwiftPM takes the release's prebuilt XCFramework, so the app builds without Rust. [The engine in Swift](docs/swift.md) has the setup and every call, by area.
 
 ## Building for iOS
 

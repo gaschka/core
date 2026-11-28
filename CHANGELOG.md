@@ -4,6 +4,9 @@ Changes to the mail engine (the `nimbra-core` crate) and its Swift API (the `Nim
 
 ## [Unreleased]
 
+### Changed
+- The Swift API reference (setting up `Engine` and every call by area) moved from the README to [docs/swift.md](docs/swift.md).
+
 ## [0.1.9] - 2026-11-28
 
 ### Breaking

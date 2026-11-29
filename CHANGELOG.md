@@ -4,6 +4,8 @@ Changes to the mail engine (the `nimbra-core` crate) and its Swift API (the `Nim
 
 ## [Unreleased]
 
+## [0.1.15] - 2026-11-29
+
 ### Breaking
 - Swift: `ThreadRow` has a new field `hasAttachments` (`Bool?`): code that builds it with its initializer (sample data, tests) passes it too (`nil` where it is not known). In the crate, `mail::Summary` and `listing::Row` have a new field `has_attachments` (`Option<bool>`).
 

@@ -40,7 +40,7 @@ use crate::store::{DbKey, Store};
 pub use backfill::{
     Backfill, Pace, Progress, Step, Window, backfill_step, progress as backfill_progress,
 };
-pub use network::{Page, Synced, page, sync};
+pub use network::{Page, Synced, page, recheck, sync};
 
 /// The schema's version, in `PRAGMA user_version`: 2 added `threads.authenticity`
 /// (`migrate`).
@@ -158,6 +158,7 @@ impl MailStore {
             }
         };
         migrate(&mut connection)?;
+        tidy(&mut connection)?;
         for file in files_of(path) {
             restrict(&file, 0o600);
         }
@@ -790,6 +791,48 @@ fn migrate(connection: &mut Connection) -> Result<()> {
     Ok(())
 }
 
+/// The state key set once `leave_spam_and_trash` ran (`tidy`).
+const LEFT_SPAM_AND_TRASH: &str = "left_spam_and_trash";
+
+/// Fixes, once, what earlier versions kept wrongly. A flag in `state` rather than a schema
+/// version, so a database tidied this way still opens in those versions.
+fn tidy(connection: &mut Connection) -> Result<()> {
+    if get_value::<bool>(connection, LEFT_SPAM_AND_TRASH)?.is_some() {
+        return Ok(());
+    }
+    let tx = connection.transaction()?;
+    leave_spam_and_trash(&tx)?;
+    set_value(&tx, LEFT_SPAM_AND_TRASH, &true)?;
+    tx.commit()?;
+    Ok(())
+}
+
+/// Takes out of every mailbox but Spam and Trash the threads listed there only by a
+/// message in one of those two (as versions before kept them: a draft moved to Trash
+/// stayed in Drafts, where Gmail no longer lists it). Their rows stay, for Trash or Spam.
+fn leave_spam_and_trash(tx: &Transaction) -> Result<()> {
+    for kept in mailboxes(tx)? {
+        let mut statement = tx.prepare(&format!(
+            "SELECT {COLUMNS} FROM members m JOIN threads t ON t.rowid = m.thread
+             LEFT JOIN contents c ON 0 WHERE m.mailbox = ?1"
+        ))?;
+        let listed = statement
+            .query_map(params![kept.name], read_stored)?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        for thread in listed {
+            let labels = &thread.summary.labels;
+            let held = kept.view.holds(labels, kept.label_id.as_deref()) == Some(true);
+            if held && !kept.takes(&thread.summary) {
+                tx.execute(
+                    "DELETE FROM members WHERE mailbox = ?1 AND thread = ?2",
+                    params![kept.name, thread.rowid],
+                )?;
+            }
+        }
+    }
+    Ok(())
+}
+
 // ---------------------------------------------------------------- mailboxes
 
 /// The state key of the change feed's point.
@@ -1160,8 +1203,14 @@ fn stored_thread(db: &Connection, id: &str) -> Result<Option<Kept>> {
 
 /// Keeps a thread's row (and, from Sent or Drafts, its recipient's name), and its search
 /// entry. A kept content made for another snippet or message count goes: the thread
-/// changed. Its rowid.
+/// changed. So does one of a thread whose date moved with neither (a draft saved again,
+/// or sent). Its rowid.
 fn put_thread(tx: &Transaction, summary: &Summary, recipient: Option<(&str, &str)>) -> Result<i64> {
+    tx.execute(
+        "DELETE FROM contents WHERE thread =
+           (SELECT rowid FROM threads WHERE id = ?1 AND timestamp_ms <> ?2)",
+        params![summary.id, summary.timestamp_ms],
+    )?;
     let rowid: i64 = tx.query_row(
         "INSERT INTO threads (id, sender, sender_address, brand_domain, recipient,
            recipient_address, subject, snippet, timestamp_ms, message_count, unread, starred,

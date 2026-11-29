@@ -23,6 +23,19 @@ impl std::fmt::Display for HistoryExpired {
 
 impl std::error::Error for HistoryExpired {}
 
+/// The thread has no draft in the account's Drafts (`Provider::draft_for_thread`): it was
+/// sent, discarded or moved to Trash.
+#[derive(Debug)]
+pub struct DraftGone;
+
+impl std::fmt::Display for DraftGone {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("That draft is no longer in Gmail.")
+    }
+}
+
+impl std::error::Error for DraftGone {}
+
 /// What changed since a point in the change feed.
 #[derive(Default, Debug)]
 pub struct Changes {
@@ -161,9 +174,45 @@ impl View {
         match self {
             View::Done => none_of(&["INBOX", "SENT", "DRAFT", "CHAT", "SPAM", "TRASH"]),
             View::AllMail => none_of(&["SPAM", "TRASH"]),
-            view => view.holds(&thread.labels, label_id) == Some(true),
+            view => {
+                view.holds(&thread.labels, label_id) == Some(true)
+                    && view
+                        .own_label(label_id)
+                        .is_none_or(|own| outside_spam_and_trash(thread, own))
+            }
         }
     }
+
+    /// The label a message needs to be in this mailbox (`None` for Spam and Trash, and
+    /// mailboxes that are searches).
+    fn own_label<'a>(&self, label_id: Option<&'a str>) -> Option<&'a str> {
+        match self {
+            View::Inbox | View::Primary | View::Updates | View::Promotions | View::Social => {
+                Some("INBOX")
+            }
+            View::Starred => Some("STARRED"),
+            View::Drafts => Some("DRAFT"),
+            View::Sent => Some("SENT"),
+            View::Important => Some("IMPORTANT"),
+            View::Label(_) => label_id,
+            _ => None,
+        }
+    }
+}
+
+/// Whether a message of the thread has `label` and is in neither Spam nor Trash. Gmail
+/// lists a mailbox without what is in those two: a draft moved to Trash keeps its DRAFT
+/// label, but it is no longer in Drafts (nor counted there).
+fn outside_spam_and_trash(thread: &Summary, label: &str) -> bool {
+    let whole = [thread.labels.clone()];
+    let messages = if thread.message_labels.is_empty() {
+        &whole[..]
+    } else {
+        &thread.message_labels[..]
+    };
+    messages.iter().any(|labels| {
+        labels.iter().any(|l| l == label) && !labels.iter().any(|l| l == "SPAM" || l == "TRASH")
+    })
 }
 
 /// Returned when Google no longer accepts the stored sign-in (revoked, or the weekly
@@ -322,6 +371,25 @@ pub(crate) fn split_quote(text: &str) -> (String, Option<String>) {
             || (line.starts_with("On ") && line.ends_with("wrote:"))
             || line.contains("Forwarded message")
             || line.starts_with("-----Original Message")
+    });
+    // The attribution above the first quoted line goes with the quote, also when it has no
+    // "On " ("Ana wrote:") or Gmail's plain text wrapped it: "On …, Ana <ana@example.com>"
+    // then "wrote:" on a line of its own.
+    let start = start.map(|start| {
+        let mut above = start;
+        while above > 0 && lines[above - 1].trim().is_empty() {
+            above -= 1;
+        }
+        let Some(last) = above.checked_sub(1) else {
+            return start;
+        };
+        if !lines[last].trim_end().ends_with("wrote:") {
+            return start;
+        }
+        match last.checked_sub(1) {
+            Some(first) if lines[first].trim_start().starts_with("On ") => first,
+            _ => last,
+        }
     });
     let join = |part: &[&str]| part.join("\n").trim_end().to_string();
     match start {
@@ -1398,7 +1466,8 @@ pub trait Provider: Send + Sync {
     fn download(&self, message_id: &str, attachment_id: &str) -> Result<Vec<u8>>;
     /// Archives, trashes, stars, marks read… a thread.
     fn change(&self, id: &str, change: Change) -> Result<()>;
-    /// The draft in a thread (Drafts lists threads).
+    /// The draft in a thread (Drafts lists threads). Fails with [`DraftGone`] when the
+    /// account's Drafts has none for it.
     fn draft_for_thread(&self, thread_id: &str) -> Result<Draft>;
     /// Saves a draft, new or over `id`; returns its id.
     fn save_draft(&self, id: Option<&str>, outgoing: &Outgoing) -> Result<String>;

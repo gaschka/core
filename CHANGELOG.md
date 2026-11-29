@@ -4,6 +4,17 @@ Changes to the mail engine (the `nimbra-core` crate) and its Swift API (the `Nim
 
 ## [Unreleased]
 
+### Fixed
+- Edit draft finds a thread's draft past the first 100 in Drafts: `draft_for_thread` reads Drafts page by page (500 a page, at most 20 pages, each through the rate limiter) until it finds it.
+- A draft moved to Trash no longer stays in the kept Drafts: like Gmail, every kept mailbox but Spam and Trash leaves out a thread that only a message in Spam or Trash would bring (`mail::View::takes`), so Sent, Starred, Important and labels too. On opening, threads the store kept in a mailbox only by such a message are taken out of it, once (their rows stay, for Trash); the schema stays 2, so the database still opens in earlier versions.
+- The Drafts count leaves out drafts in Trash, as the Drafts list does: Gmail's count is now read from the Drafts list's own request (`threads.list` with `labelIds=DRAFT`, which leaves out Spam and Trash) rather than the DRAFT label's `threadsTotal`, which still counts a draft moved to Trash.
+- A draft saved again (or sent) with the same message count and snippet is read again rather than opened from its kept copy: `listing::merge` no longer carries over what was read of a draft thread whose date moved, and the store drops a thread's kept messages when its date moves.
+- A draft whose plain text Gmail wrapped (`On …, Ana <ana@example.com>` then `wrote:` on a line of its own) keeps that attribution with its quote when opened (`Draft::quoted`), and `composing::message_html` quotes it as one line, as it does an attribution without a date (`Ana wrote:`).
+
+### Added
+- In the crate: `mailstore::recheck` brings one thread's kept row up to date from the server now, or takes it out when the server no longer has it (network). `mail::DraftGone` is the error `Provider::draft_for_thread` fails with when the account's Drafts has no draft for the thread.
+- Editing a draft again keeps its quote as it was: `composing::draft_parts` splits a saved draft's HTML into what was written (without the wrapper and line breaks `message_html` put around it, so saving again no longer nests another wrapper and adds an empty line each time) and its quote block, and `composing::message_html_quoting` saves what was written with that quote block unchanged, rather than rebuilding it from text. Swift: `draftParts(html:)` (a new `DraftQuote` record) and `messageHtmlQuoting(written:signature:quote:)`, both memory only.
+
 ## [0.1.12] - 2026-11-29
 
 ### Breaking

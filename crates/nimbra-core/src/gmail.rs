@@ -472,6 +472,43 @@ fn send(mut stream: &TcpStream, status: &str, body: &str) {
     );
 }
 
+/// Drafts asked for in one page of `drafts.list` (Gmail's most).
+const DRAFTS_PAGE: usize = 500;
+/// The most pages of Drafts `draft_for_thread` reads.
+const DRAFT_PAGES: usize = 20;
+
+/// The id of the draft in `thread_id`, from Drafts read page by page with `page` (given the
+/// page token, `None` for the first; it answers each draft's id and thread, and the next
+/// page's token). Stops at the first match, at the last page, at a page token that is not
+/// one, or after `DRAFT_PAGES` pages: then [`DraftGone`].
+fn find_draft(
+    thread_id: &str,
+    mut page: impl FnMut(Option<&str>) -> Result<(Vec<(String, String)>, Option<String>)>,
+) -> Result<String> {
+    let mut token: Option<String> = None;
+    for _ in 0..DRAFT_PAGES {
+        let (drafts, next) = page(token.as_deref())?;
+        if let Some(id) = drafts
+            .into_iter()
+            .find(|(_, thread)| thread == thread_id)
+            .map(|(id, _)| id)
+        {
+            return if is_draft_id(&id) {
+                Ok(id)
+            } else {
+                bail!("unexpected draft id")
+            };
+        }
+        match next {
+            Some(next) if next.len() <= 512 && next.chars().all(|c| c.is_ascii_graphic()) => {
+                token = Some(next)
+            }
+            _ => break,
+        }
+    }
+    Err(DraftGone.into())
+}
+
 // ------------------------------------------------------------------ client
 
 pub struct Client {
@@ -1407,11 +1444,15 @@ impl Client {
     }
 
     /// Loads the draft that belongs to a thread in the Drafts mailbox, ready for editing.
+    /// Drafts is read page by page until the thread's draft is found (at most
+    /// `DRAFT_PAGES` pages, each through the rate limiter); [`DraftGone`] when it has none.
     pub fn draft_for_thread(&self, thread_id: &str) -> Result<Draft> {
         #[derive(Deserialize, Default)]
+        #[serde(rename_all = "camelCase")]
         struct Listing {
             #[serde(default)]
             drafts: Vec<Entry>,
+            next_page_token: Option<String>,
         }
         #[derive(Deserialize)]
         struct Entry {
@@ -1423,19 +1464,21 @@ impl Client {
         struct EntryMessage {
             thread_id: String,
         }
-        let listing: Listing = self.send(
-            http()
+        let id = find_draft(thread_id, |token| {
+            let mut request = http()
                 .get(&format!("{API}/drafts"))
-                .query("maxResults", "100"),
-            None,
-        )?;
-        let id = listing
-            .drafts
-            .into_iter()
-            .find(|entry| entry.message.thread_id == thread_id)
-            .map(|entry| entry.id)
-            .filter(|id| is_draft_id(id))
-            .ok_or_else(|| anyhow!("That draft is no longer in Gmail."))?;
+                .query("maxResults", &DRAFTS_PAGE.to_string());
+            if let Some(token) = token {
+                request = request.query("pageToken", token);
+            }
+            let listing: Listing = self.send(request, None)?;
+            let drafts = listing
+                .drafts
+                .into_iter()
+                .map(|entry| (entry.id, entry.message.thread_id))
+                .collect();
+            Ok((drafts, listing.next_page_token))
+        })?;
         self.draft(&id, thread_id)
     }
 
@@ -1713,15 +1756,10 @@ impl Client {
 
     /// Sidebar counts per label id, as (unread, total) threads. Unread counts only threads
     /// still in the inbox: Gmail's own label counts include archived ("Done") threads, which
-    /// the mailboxes here do not list. Total is read for Drafts only (0 elsewhere). A label
-    /// that cannot be read is simply left out.
+    /// the mailboxes here do not list. Total is read for Drafts only (0 elsewhere), from the
+    /// Drafts list itself: the label's own `threadsTotal` still counts a draft moved to Trash.
+    /// A label that cannot be read is simply left out.
     pub fn counts(&self, label_ids: &[String]) -> std::collections::HashMap<String, (u32, u32)> {
-        #[derive(Deserialize)]
-        #[serde(rename_all = "camelCase")]
-        struct Detail {
-            #[serde(default)]
-            threads_total: u32,
-        }
         let ids: Vec<&String> = label_ids.iter().filter(|id| is_label_id(id)).collect();
         if ids.is_empty() || self.access_token().is_err() {
             return Default::default();
@@ -1734,13 +1772,14 @@ impl Client {
                 scope.spawn(move || {
                     let _priority = crate::quota::enter(priority);
                     for (id, slot) in ids.iter().zip(out) {
-                        *slot = if id.as_str() == "DRAFT" {
-                            self.send::<Detail>(http().get(&format!("{API}/labels/{id}")), None)
-                                .ok()
-                                .map(|d| (0, d.threads_total))
-                        } else {
-                            self.inbox_unread(id).ok().map(|unread| (unread, 0))
-                        };
+                        let count = self.thread_count(id).ok();
+                        *slot = count.map(|n| {
+                            if id.as_str() == "DRAFT" {
+                                (0, n)
+                            } else {
+                                (n, 0)
+                            }
+                        });
                     }
                 });
             }
@@ -1751,9 +1790,10 @@ impl Client {
             .collect()
     }
 
-    /// Unread threads in the inbox that carry this label, counted from thread ids (Gmail has
-    /// no count for two labels together). Stops at COUNT_CAP.
-    fn inbox_unread(&self, label_id: &str) -> Result<u32> {
+    /// A label's sidebar count, from thread ids (`count_page_request`): every thread in Drafts,
+    /// or the unread ones in the inbox that carry the label (Gmail has no count for two labels
+    /// together). Neither counts Spam or Trash, as their lists do not. Stops at COUNT_CAP.
+    fn thread_count(&self, label_id: &str) -> Result<u32> {
         #[derive(Deserialize)]
         #[serde(rename_all = "camelCase")]
         struct Page {
@@ -1764,18 +1804,7 @@ impl Client {
         let mut count = 0u32;
         let mut token: Option<String> = None;
         loop {
-            let mut request = http()
-                .get(&format!("{API}/threads"))
-                .query("maxResults", "500")
-                .query("fields", "threads/id,nextPageToken")
-                .query("labelIds", "INBOX")
-                .query("labelIds", "UNREAD");
-            if label_id != "INBOX" {
-                request = request.query("labelIds", label_id);
-            }
-            if let Some(token) = &token {
-                request = request.query("pageToken", token);
-            }
+            let request = count_page_request(label_id, token.as_deref())?;
             let page: Page = self.send(request, None)?;
             count += page.threads.len() as u32;
             match page.next_page_token {
@@ -2334,6 +2363,37 @@ fn count_request(query: &str) -> Result<ureq::Request> {
         .query("q", &search_query(Some(query))?))
 }
 
+/// A page of the thread ids a label's sidebar count is counted from (`Client::thread_count`).
+/// Drafts is the Drafts list's own request (`Client::list`), so a draft in Trash, which keeps
+/// its DRAFT label, is no more counted than listed; any other label counts its unread threads
+/// in the inbox. Without `includeSpamTrash`, Gmail leaves Spam and Trash out of both.
+fn count_page_request(label_id: &str, page: Option<&str>) -> Result<ureq::Request> {
+    if !is_label_id(label_id) {
+        bail!("unexpected label id");
+    }
+    let mut request = http()
+        .get(&format!("{API}/threads"))
+        .query("maxResults", "500")
+        .query("fields", "threads/id,nextPageToken");
+    if label_id == "DRAFT" {
+        request = request.query("labelIds", "DRAFT");
+    } else {
+        request = request
+            .query("labelIds", "INBOX")
+            .query("labelIds", "UNREAD");
+        if label_id != "INBOX" {
+            request = request.query("labelIds", label_id);
+        }
+    }
+    if let Some(page) = page {
+        if page.len() > 512 || !page.chars().all(|c| c.is_ascii_graphic()) {
+            bail!("unexpected page token");
+        }
+        request = request.query("pageToken", page);
+    }
+    Ok(request)
+}
+
 /// The answer to `count_request`.
 #[derive(Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
@@ -2533,6 +2593,66 @@ fn body_blocks(payload: &Part) -> Vec<crate::rich::Block> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_drafts_count_is_counted_from_the_drafts_list_not_the_label() {
+        let pairs = |label: &str, page: Option<&str>| {
+            let request = count_page_request(label, page).unwrap();
+            assert_eq!(request.method(), "GET");
+            let url = request.request_url().unwrap();
+            // Never `labels/DRAFT`: its threadsTotal still counts a draft moved to Trash.
+            assert!(url.as_url().path().ends_with("/gmail/v1/users/me/threads"));
+            assert_eq!(crate::quota::cost_of("GET", request.url()), 10);
+            url.query_pairs()
+                .into_iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect::<Vec<_>>()
+        };
+        let own = |pairs: &[(&str, &str)]| {
+            pairs
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect::<Vec<_>>()
+        };
+        let head = [
+            ("maxResults", "500"),
+            ("fields", "threads/id,nextPageToken"),
+        ];
+        // The Drafts list's own label, every thread, without Spam and Trash.
+        assert_eq!(
+            pairs("DRAFT", Some("next")),
+            own(&[
+                head[0],
+                head[1],
+                ("labelIds", "DRAFT"),
+                ("pageToken", "next")
+            ])
+        );
+        assert_eq!(
+            pairs("INBOX", None),
+            own(&[
+                head[0],
+                head[1],
+                ("labelIds", "INBOX"),
+                ("labelIds", "UNREAD")
+            ])
+        );
+        assert_eq!(
+            pairs("Label_1", None),
+            own(&[
+                head[0],
+                head[1],
+                ("labelIds", "INBOX"),
+                ("labelIds", "UNREAD"),
+                ("labelIds", "Label_1"),
+            ])
+        );
+        for (label, page) in [("DRAFT", "a b"), ("../x", "p")] {
+            assert!(count_page_request(label, Some(page)).is_err());
+        }
+        let url = count_page_request("DRAFT", None).unwrap().url().to_string();
+        assert!(!url.contains("includeSpamTrash"));
+    }
 
     #[test]
     fn a_search_count_asks_for_the_estimate_of_the_searchs_own_query() {
@@ -2876,6 +2996,89 @@ mod tests {
     }
 
     #[test]
+    fn a_threads_draft_is_found_past_the_first_page_of_drafts() {
+        // Two pages of Drafts, as Gmail answers them: the thread's draft is on the second.
+        let pages = |asked: &mut Vec<Option<String>>, token: Option<&str>| {
+            asked.push(token.map(String::from));
+            Ok(match token {
+                None => (
+                    vec![("r-1".into(), "t1".into()), ("r-2".into(), "t2".into())],
+                    Some("page2".into()),
+                ),
+                Some("page2") => (vec![("r-3".into(), "t3".into())], None),
+                Some(_) => bail!("unknown page"),
+            })
+        };
+        let mut asked = Vec::new();
+        let found = find_draft("t3", |token| pages(&mut asked, token)).unwrap();
+        assert_eq!(found, "r-3");
+        assert_eq!(asked, [None, Some("page2".to_string())]);
+        // The first page's draft is found without asking for the second.
+        let mut asked = Vec::new();
+        assert_eq!(find_draft("t1", |t| pages(&mut asked, t)).unwrap(), "r-1");
+        assert_eq!(asked.len(), 1);
+        // None in any page: gone, after the last page.
+        let mut asked = Vec::new();
+        let gone = find_draft("t9", |t| pages(&mut asked, t)).unwrap_err();
+        assert!(gone.is::<DraftGone>());
+        assert_eq!(asked.len(), 2);
+        // A Drafts that never ends is read no further than its cap.
+        let mut count = 0;
+        let endless = find_draft("t9", |_| {
+            count += 1;
+            Ok((vec![("r-1".into(), "t1".into())], Some("more".into())))
+        });
+        assert!(endless.unwrap_err().is::<DraftGone>());
+        assert_eq!(count, DRAFT_PAGES);
+        // A failing page fails the lookup (offline is not "gone").
+        let failed = find_draft("t3", |_| Err(anyhow!("offline")));
+        assert!(!failed.unwrap_err().is::<DraftGone>());
+    }
+
+    #[test]
+    fn mailboxes_leave_out_trash_and_spam_as_gmail_lists_them() {
+        let thread = |messages: &[&[&str]]| Summary {
+            id: "t".into(),
+            sender: String::new(),
+            sender_address: String::new(),
+            brand_domain: None,
+            authenticity: Default::default(),
+            subject: String::new(),
+            snippet: String::new(),
+            timestamp_ms: 0,
+            message_count: messages.len(),
+            unread: false,
+            starred: false,
+            labels: messages
+                .iter()
+                .flat_map(|m| m.iter().map(|l| l.to_string()))
+                .collect(),
+            message_labels: messages
+                .iter()
+                .map(|m| m.iter().map(|l| l.to_string()).collect())
+                .collect(),
+            senders: Vec::new(),
+            people: Vec::new(),
+        };
+        let takes = |view: View, messages: &[&[&str]]| view.takes(&thread(messages), None);
+        // A draft moved to Trash keeps its DRAFT label: Gmail's Drafts no longer lists it.
+        assert!(takes(View::Drafts, &[&["DRAFT"]]));
+        assert!(!takes(View::Drafts, &[&["DRAFT", "TRASH"]]));
+        assert!(takes(View::Trash, &[&["DRAFT", "TRASH"]]));
+        assert!(!takes(View::Sent, &[&["SENT", "TRASH"]]));
+        assert!(!takes(View::Starred, &[&["STARRED", "SPAM"]]));
+        assert!(takes(View::Spam, &[&["STARRED", "SPAM"]]));
+        // Message by message: a reply's trashed draft leaves Drafts, not its thread's Inbox.
+        let reply: &[&[&str]] = &[&["INBOX"], &["DRAFT", "TRASH"]];
+        assert!(takes(View::Inbox, reply) && !takes(View::Drafts, reply));
+        assert!(takes(View::Drafts, &[&["INBOX"], &["DRAFT"], &["TRASH"]]));
+        // Categories stay as the thread's labels say, but not from Trash.
+        assert!(takes(View::Primary, &[&["CATEGORY_PERSONAL"], &["INBOX"]]));
+        let label = |messages: &[&[&str]]| View::Label(0).takes(&thread(messages), Some("Label_1"));
+        assert!(label(&[&["Label_1"]]) && !label(&[&["Label_1", "TRASH"]]));
+    }
+
+    #[test]
     fn a_failing_gmail_may_have_sent_it_and_a_refusing_one_has_not() {
         let unclear = |code| while_sending(api_error(code, "{}")).is::<MayHaveArrived>();
         assert!(unclear(500) && unclear(502) && unclear(503) && unclear(408));
@@ -2999,6 +3202,31 @@ mod tests {
         assert_eq!(own, "Luan");
         assert!(quoted.unwrap().starts_with("---------- Forwarded"));
         assert_eq!(split_quote("Just me"), ("Just me".to_string(), None));
+    }
+
+    #[test]
+    fn an_attribution_gmail_wrapped_goes_with_the_quote() {
+        let (own, quoted) = split_quote(
+            "1x PLA\n16kg\n\nOn Fri, 27 Nov 2026 at 11:54, Kristina Gjokaj <kristina@example.com>\n\
+             wrote:\n\n> 1x C-01\n>\n> On 27 Nov 2026 at 10:48 +0100, Kristina <k@example.com>,\n\
+             > wrote:\n> > older\n",
+        );
+        assert_eq!(own, "1x PLA\n16kg");
+        let quoted = quoted.unwrap();
+        assert!(quoted.starts_with("On Fri, 27 Nov 2026 at 11:54, Kristina Gjokaj"));
+        assert!(quoted.ends_with("> > older"));
+        // Without a date: "Ana wrote:" alone.
+        let (own, quoted) = split_quote("Yes.\n\nAna wrote:\n> Lunch?");
+        assert_eq!(
+            (own.as_str(), quoted.as_deref()),
+            ("Yes.", Some("Ana wrote:\n> Lunch?"))
+        );
+        // Saved here again (the attribution on one line): unchanged.
+        let (own, quoted) = split_quote("Yes.\n\nOn Tue, Ana wrote:\n> Lunch?");
+        assert_eq!(
+            (own.as_str(), quoted.as_deref()),
+            ("Yes.", Some("On Tue, Ana wrote:\n> Lunch?"))
+        );
     }
 
     #[test]

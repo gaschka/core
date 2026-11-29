@@ -1034,6 +1034,10 @@ pub struct Summary {
     /// so a brand logo may stand for the sender (`bimi`). `None` for a recipient's row.
     #[serde(default)]
     pub brand_domain: Option<String>,
+    /// Whether the latest message's sender is vouched for (`authenticity`). `Unknown` for
+    /// a recipient's row and for rows kept before it was read.
+    #[serde(default)]
+    pub authenticity: Authenticity,
     pub subject: String,
     pub snippet: String,
     pub timestamp_ms: i64,
@@ -1088,6 +1092,8 @@ pub struct Message {
     pub blocks: Vec<crate::rich::Block>,
     /// The original HTML body, if the message has one, for "Show original".
     pub html: Option<String>,
+    /// Whether its sender is vouched for (`authenticity`).
+    pub authenticity: Authenticity,
 }
 
 /// `"Mira Kovač" <mira@example.com>` becomes `Mira Kovač`; a bare address stays as is.
@@ -1370,28 +1376,227 @@ pub trait Provider: Send + Sync {
 /// The connection the app holds for an account.
 pub type Client = dyn Provider;
 
-/// The sender's domain, when the receiving provider says the message passed DMARC for it.
-/// Only the topmost `Authentication-Results` (`results`) counts: it is the provider's own,
-/// added last, while any below it came with the message and could say anything. The
-/// domain DMARC passed for (`header.from`) must be the From address's.
-pub fn dmarc_domain(results: &str, from_address: &str) -> Option<String> {
-    let from = from_address
+/// Whether the receiving provider vouches for the From address's domain, as its topmost
+/// `Authentication-Results` says. Decides which pictures may stand for the sender
+/// (`avatars`): none for `Fail`, so a forged message never wears the real sender's face.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Authenticity {
+    /// DMARC passed, aligned with the From domain.
+    Pass,
+    /// DMARC (or Microsoft's composite authentication) failed for the From domain.
+    Fail,
+    /// Nothing either way: no results, no DMARC record, a temporary error, or kept before
+    /// it was read.
+    #[default]
+    Unknown,
+}
+
+/// The provider that took the user's mail in, whose `Authentication-Results` alone are
+/// believed: one it did not add (none at all, or the sender's own, written to look like a
+/// provider's) says nothing.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Receiver {
+    /// Gmail's API: Google's own results, as `mx.google.com`.
+    Gmail,
+    /// An IMAP account at this IMAP host: results whose authserv-id is under the host's
+    /// organisational domain, or a known provider's for it (`provider_ids`).
+    Imap(String),
+    /// No one, as for a message opened from a file: no results are believed.
+    Nobody,
+}
+
+impl Receiver {
+    /// Whether `results` (an `Authentication-Results` value) was added by this provider,
+    /// as its authserv-id (the name before the first `;`) says.
+    pub fn added(&self, results: &str) -> bool {
+        let id = authserv_id(results);
+        match self {
+            Receiver::Gmail => id.as_deref() == Some(GOOGLE),
+            Receiver::Imap(host) => {
+                let Some(host) = organisation(host) else {
+                    return false;
+                };
+                let ids = provider_ids(&host);
+                match id {
+                    Some(id) if ids.google => id == GOOGLE,
+                    Some(id) => organisation(&id)
+                        .is_some_and(|id| id == host || ids.organisations.contains(&id.as_str())),
+                    None => ids.without_id && results.contains('='),
+                }
+            }
+            Receiver::Nobody => false,
+        }
+    }
+}
+
+/// Google's authserv-id, on Gmail and on Gmail over IMAP.
+const GOOGLE: &str = "mx.google.com";
+
+/// The authserv-ids a provider's mail servers sign their results with, by the
+/// organisational domain of its IMAP host.
+struct ProviderIds {
+    /// Only Google's own id (`GOOGLE`).
+    google: bool,
+    /// Organisational domains of its ids, besides the IMAP host's own.
+    organisations: &'static [&'static str],
+    /// Results with no authserv-id at all, which is how Microsoft writes them
+    /// (`spf=pass ...; dmarc=pass ...; compauth=pass`).
+    ///
+    /// The limit: with no id, nothing in the header itself tells Microsoft's from one the
+    /// sender wrote. It is believed only as the topmost `Authentication-Results`, which
+    /// Microsoft adds above anything the sender wrote as it takes mail in; a message it
+    /// added none to (as may be mail inside one organisation) would be judged by the
+    /// sender's own. No header Microsoft adds beside it marks its
+    /// results in a way IMAP clients reliably see, so this is not narrowed further.
+    without_id: bool,
+}
+
+fn provider_ids(host: &str) -> ProviderIds {
+    let (google, organisations, without_id): (bool, &'static [&'static str], bool) = match host {
+        "gmail.com" | "googlemail.com" => (true, &[], false),
+        "outlook.com" | "office365.com" | "hotmail.com" | "live.com" => {
+            (false, &["outlook.com", "microsoft.com"], true)
+        }
+        // iCloud: imap.mail.me.com, results by dmarc.icloud.com and the like.
+        "me.com" | "icloud.com" | "mac.com" => (false, &["icloud.com"], false),
+        // Fastmail: imap.fastmail.com, results by mx.messagingengine.com.
+        "fastmail.com" => (false, &["messagingengine.com"], false),
+        // AOL runs on Yahoo's mail servers.
+        "aol.com" => (false, &["yahoo.com"], false),
+        "zoho.com" => (false, &["zohomail.com"], false),
+        "zoho.eu" => (false, &["zohomail.eu"], false),
+        "zoho.in" => (false, &["zohomail.in"], false),
+        _ => (false, &[], false),
+    };
+    ProviderIds {
+        google,
+        organisations,
+        without_id,
+    }
+}
+
+/// The authserv-id of an `Authentication-Results` value, in lowercase without a root dot:
+/// what comes before the first `;`, less comments and the optional version number. `None`
+/// when that is already a result (`spf=pass ...`), as Microsoft writes them.
+fn authserv_id(results: &str) -> Option<String> {
+    let first = results.split(';').next()?;
+    let mut depth = 0usize;
+    let mut plain = String::new();
+    for c in first.chars() {
+        match c {
+            '(' => depth += 1,
+            ')' => depth = depth.saturating_sub(1),
+            _ if depth == 0 => plain.push(c),
+            _ => {}
+        }
+    }
+    let id = plain.split_whitespace().next()?;
+    if id.contains('=') {
+        return None;
+    }
+    Some(id.trim_end_matches('.').to_ascii_lowercase())
+}
+
+/// The results of the methods in an `Authentication-Results` value, after its authserv-id
+/// (all of them when it has none, as Microsoft's).
+fn methods(results: &str) -> impl Iterator<Item = &str> {
+    let skip = usize::from(authserv_id(results).is_some() || !results.contains('='));
+    results.split(';').skip(skip)
+}
+
+/// How far the user's provider (`receiver`) vouches for the From address (`Authenticity`),
+/// from the topmost `Authentication-Results` (`results`) as `dmarc_domain` reads it:
+/// `Unknown` when `receiver` did not add it.
+pub fn authenticity(results: &str, from_address: &str, receiver: &Receiver) -> Authenticity {
+    if dmarc_domain(results, from_address, receiver).is_some() {
+        return Authenticity::Pass;
+    }
+    let Some(from) = from_domain(from_address) else {
+        return Authenticity::Unknown;
+    };
+    if !receiver.added(results) {
+        return Authenticity::Unknown;
+    }
+    let failed = methods(results).any(|method| {
+        let method = method.to_ascii_lowercase();
+        let Some(result) = method.split_whitespace().next() else {
+            return false;
+        };
+        if result != "dmarc=fail" && result != "compauth=fail" {
+            return false;
+        }
+        header_from(&method).is_none_or(|domain| domain == from)
+    });
+    if failed {
+        Authenticity::Fail
+    } else {
+        Authenticity::Unknown
+    }
+}
+
+/// The domain a method was checked for (`header.from=`), as `ascii_domain` writes it.
+/// `None` when it names none, or not a domain.
+fn header_from(method: &str) -> Option<String> {
+    method
+        .split_whitespace()
+        .find_map(|word| word.strip_prefix("header.from="))
+        .map(|domain| domain.trim_matches(|c| c == '"' || c == ';'))
+        .and_then(ascii_domain)
+}
+
+/// The From address's domain, as `ascii_domain` writes it.
+fn from_domain(from_address: &str) -> Option<String> {
+    from_address
         .trim()
         .rsplit_once('@')
-        .map(|(_, domain)| domain.trim_end_matches('>').to_ascii_lowercase())
-        .filter(|domain| domain.contains('.') && !domain.is_empty())?;
-    results.split(';').skip(1).find_map(|method| {
+        .and_then(|(_, domain)| ascii_domain(domain.trim_end_matches('>')))
+}
+
+/// The organisational domain of `domain` (lowercase ASCII, international names in their
+/// `xn--` form): its registrable domain under the Public Suffix List, as `shop.co.uk` for
+/// `news.shop.co.uk`. `None` for a public suffix itself or a name under no known suffix.
+pub fn organisation(domain: &str) -> Option<String> {
+    let domain = ascii_domain(domain)?;
+    let found = psl::domain(domain.as_bytes())?;
+    if !found.suffix().is_known() {
+        return None;
+    }
+    std::str::from_utf8(found.as_bytes())
+        .ok()
+        .map(str::to_string)
+}
+
+/// `domain` in lowercase ASCII (`xn--` labels for an international name), without a root
+/// dot, when it is a host name with at least two labels.
+pub fn ascii_domain(domain: &str) -> Option<String> {
+    let domain = domain.trim().trim_end_matches('.');
+    if domain.is_empty() || domain.len() > 253 || domain.contains(['/', ':', '@', '[', '%']) {
+        return None;
+    }
+    match url::Host::parse(domain).ok()? {
+        url::Host::Domain(domain) if domain.contains('.') => Some(domain.to_ascii_lowercase()),
+        _ => None,
+    }
+}
+
+/// The sender's domain, when the user's provider (`receiver`) says the message passed
+/// DMARC for it. Only the topmost `Authentication-Results` (`results`) counts, and only
+/// when `receiver` added it (`Receiver::added`): it is the provider's own, added last,
+/// while any below it came with the message and could say anything. The domain DMARC
+/// passed for (`header.from`) must be the From address's.
+pub fn dmarc_domain(results: &str, from_address: &str, receiver: &Receiver) -> Option<String> {
+    let from = from_domain(from_address)?;
+    if !receiver.added(results) {
+        return None;
+    }
+    methods(results).find_map(|method| {
         let mut words = method.split_whitespace();
         let result = words.next()?.to_ascii_lowercase();
         if result != "dmarc=pass" {
             return None;
         }
-        let passed = method
-            .split_whitespace()
-            .find_map(|word| word.strip_prefix("header.from="))?
-            .trim_matches(|c| c == '"' || c == ';')
-            .to_ascii_lowercase();
-        (passed == from).then_some(from.clone())
+        (header_from(method)? == from).then_some(from.clone())
     })
 }
 
@@ -1459,38 +1664,260 @@ mod tests {
 
     #[test]
     fn dmarc_passes_only_for_the_senders_own_domain() {
+        let gmail = &Receiver::Gmail;
         let google = "mx.google.com; dkim=pass header.i=@github.com; spf=pass smtp.mailfrom=github.com; dmarc=pass (p=REJECT sp=REJECT dis=NONE) header.from=github.com";
         assert_eq!(
-            dmarc_domain(google, "noreply@github.com"),
+            dmarc_domain(google, "noreply@github.com", gmail),
             Some("github.com".into())
         );
-        // Microsoft's way of writing it, and an address in any case.
+        // Microsoft's way of writing it (no authserv-id), and an address in any case.
         let microsoft = "spf=pass (sender IP is 1.2.3.4) smtp.mailfrom=stripe.com; dkim=pass (signature was verified) header.d=stripe.com;dmarc=pass action=none header.from=stripe.com;compauth=pass reason=100";
-        assert_eq!(
-            dmarc_domain(
-                &format!("mx.microsoft.com; {microsoft}"),
-                "Receipts@Stripe.com"
-            ),
-            Some("stripe.com".into())
-        );
+        let office = &Receiver::Imap("outlook.office365.com".into());
+        for results in [
+            microsoft.to_string(),
+            format!("mx.microsoft.com; {microsoft}"),
+        ] {
+            assert_eq!(
+                dmarc_domain(&results, "Receipts@Stripe.com", office),
+                Some("stripe.com".into()),
+                "{results}"
+            );
+        }
         // Passed, but for another domain than the one the reader sees.
-        assert_eq!(dmarc_domain(google, "security@paypal.com"), None);
+        assert_eq!(dmarc_domain(google, "security@paypal.com", gmail), None);
         // Not a pass.
         for result in ["fail", "none", "temperror", "bestguesspass"] {
             let header = format!("mx.google.com; dmarc={result} header.from=github.com");
             assert_eq!(
-                dmarc_domain(&header, "noreply@github.com"),
+                dmarc_domain(&header, "noreply@github.com", gmail),
                 None,
                 "{result}"
             );
         }
         // The server's own id is not a result, even when it looks like one.
         assert_eq!(
-            dmarc_domain("dmarc=pass header.from=github.com", "noreply@github.com"),
+            dmarc_domain(
+                "dmarc=pass header.from=github.com",
+                "noreply@github.com",
+                gmail
+            ),
             None
         );
-        assert_eq!(dmarc_domain("", "noreply@github.com"), None);
-        assert_eq!(dmarc_domain(google, "not an address"), None);
+        assert_eq!(dmarc_domain("", "noreply@github.com", gmail), None);
+        assert_eq!(dmarc_domain(google, "not an address", gmail), None);
+    }
+
+    #[test]
+    fn authenticity_passes_fails_or_stays_unknown_for_the_from_domain() {
+        let gmail = Receiver::Gmail;
+        let office = Receiver::Imap("outlook.office365.com".into());
+        let example = Receiver::Imap("imap.example.net".into());
+        let cases = [
+            (
+                "mx.google.com; dkim=pass; dmarc=pass (p=REJECT) header.from=shop.com",
+                &gmail,
+                Authenticity::Pass,
+            ),
+            (
+                "mx.google.com; spf=fail; dmarc=fail (p=REJECT) header.from=shop.com",
+                &gmail,
+                Authenticity::Fail,
+            ),
+            (
+                "mx.microsoft.com; spf=fail; dmarc=fail action=quarantine header.from=Shop.com",
+                &office,
+                Authenticity::Fail,
+            ),
+            (
+                "spf=none; dmarc=none action=none header.from=shop.com;compauth=fail reason=001",
+                &office,
+                Authenticity::Fail,
+            ),
+            ("mx.example.net; dmarc=fail", &example, Authenticity::Fail),
+            (
+                "mx.google.com; dmarc=fail header.from=other.com",
+                &gmail,
+                Authenticity::Unknown,
+            ),
+            (
+                "mx.google.com; dmarc=pass header.from=other.com",
+                &gmail,
+                Authenticity::Unknown,
+            ),
+            (
+                "mx.google.com; dmarc=none header.from=shop.com",
+                &gmail,
+                Authenticity::Unknown,
+            ),
+            (
+                "mx.google.com; dmarc=temperror header.from=shop.com",
+                &gmail,
+                Authenticity::Unknown,
+            ),
+            (
+                "mx.google.com; compauth=pass reason=100",
+                &gmail,
+                Authenticity::Unknown,
+            ),
+            // The server's own id is not a result.
+            (
+                "dmarc=fail header.from=shop.com",
+                &example,
+                Authenticity::Unknown,
+            ),
+            ("", &gmail, Authenticity::Unknown),
+        ];
+        for (results, receiver, expected) in cases {
+            assert_eq!(
+                authenticity(results, "hi@shop.com", receiver),
+                expected,
+                "{results}"
+            );
+        }
+        assert_eq!(
+            authenticity("mx.google.com; dmarc=fail", "not an address", &gmail),
+            Authenticity::Unknown
+        );
+    }
+
+    #[test]
+    fn results_the_users_own_provider_did_not_add_say_nothing() {
+        let pass = |id: &str| format!("{id}; dkim=pass; dmarc=pass header.from=paypal.com");
+        let fail = |id: &str| format!("{id}; dmarc=fail header.from=paypal.com");
+        let cases = [
+            // Gmail's API: Google's own id only.
+            (Receiver::Gmail, "mx.google.com", true),
+            (Receiver::Gmail, "MX.Google.com. 1 (a comment)", true),
+            (Receiver::Gmail, "mx.google.com.evil.example", false),
+            (Receiver::Gmail, "relay.google.com", false),
+            (Receiver::Gmail, "evil.example", false),
+            // Gmail over IMAP is Google too.
+            (
+                Receiver::Imap("imap.gmail.com".into()),
+                "mx.google.com",
+                true,
+            ),
+            (Receiver::Imap("imap.gmail.com".into()), "gmail.com", false),
+            // A self-hosted server: under its own organisational domain.
+            (
+                Receiver::Imap("imap.shop.co.uk".into()),
+                "mx2.shop.co.uk",
+                true,
+            ),
+            (
+                Receiver::Imap("imap.shop.co.uk".into()),
+                "mx.google.com",
+                false,
+            ),
+            (Receiver::Imap("imap.shop.co.uk".into()), "co.uk", false),
+            // Providers whose results are signed by another of their domains.
+            (
+                Receiver::Imap("imap.mail.me.com".into()),
+                "dmarc.icloud.com",
+                true,
+            ),
+            (
+                Receiver::Imap("imap.fastmail.com".into()),
+                "mx3.messagingengine.com",
+                true,
+            ),
+            (
+                Receiver::Imap("imap.aol.com".into()),
+                "atlas101.aol.mail.bf1.yahoo.com",
+                true,
+            ),
+            (
+                Receiver::Imap("outlook.office365.com".into()),
+                "mx.microsoft.com",
+                true,
+            ),
+            (
+                Receiver::Imap("imap.mail.me.com".into()),
+                "mx.google.com",
+                false,
+            ),
+            // A host with no organisation believes nothing.
+            (Receiver::Imap("127.0.0.1".into()), "localhost", false),
+            (Receiver::Nobody, "mx.google.com", false),
+        ];
+        for (receiver, id, added) in cases {
+            let (passed, failed) = if added {
+                (Some("paypal.com".to_string()), Authenticity::Fail)
+            } else {
+                (None, Authenticity::Unknown)
+            };
+            assert_eq!(
+                dmarc_domain(&pass(id), "service@paypal.com", &receiver),
+                passed,
+                "{receiver:?} {id}"
+            );
+            assert_eq!(
+                authenticity(&fail(id), "service@paypal.com", &receiver),
+                failed,
+                "{receiver:?} {id}"
+            );
+        }
+        // Results with no authserv-id are Microsoft's only.
+        let bare =
+            "spf=pass smtp.mailfrom=paypal.com; dmarc=pass action=none header.from=paypal.com";
+        assert_eq!(
+            dmarc_domain(
+                bare,
+                "service@paypal.com",
+                &Receiver::Imap("imap.shop.com".into())
+            ),
+            None
+        );
+        assert_eq!(
+            dmarc_domain(bare, "service@paypal.com", &Receiver::Gmail),
+            None
+        );
+    }
+
+    #[test]
+    fn an_international_from_domain_matches_its_ascii_form_in_the_results() {
+        let results = "mx.google.com; dmarc=pass header.from=xn--bcher-kva.de";
+        assert_eq!(
+            dmarc_domain(results, "ana@Bücher.de", &Receiver::Gmail),
+            Some("xn--bcher-kva.de".into())
+        );
+        let unicode = "mx.google.com; dmarc=fail header.from=bücher.de";
+        assert_eq!(
+            authenticity(unicode, "ana@xn--bcher-kva.de", &Receiver::Gmail),
+            Authenticity::Fail
+        );
+    }
+
+    #[test]
+    fn rows_kept_before_authenticity_decode_as_unknown() {
+        let kept = r#"{"id":"t","sender":"A","subject":"s","snippet":"","timestamp_ms":0,"message_count":1,"unread":false,"starred":false,"labels":[],"message_labels":[]}"#;
+        let summary: Summary = serde_json::from_str(kept).unwrap();
+        assert_eq!(summary.authenticity, Authenticity::Unknown);
+    }
+
+    #[test]
+    fn the_organisation_is_the_registrable_domain() {
+        for (domain, expected) in [
+            ("example.com", Some("example.com")),
+            ("Mail.News.Example.COM.", Some("example.com")),
+            ("news.shop.co.uk", Some("shop.co.uk")),
+            ("shop.co.uk", Some("shop.co.uk")),
+            ("someone.github.io", Some("someone.github.io")),
+            ("bücher.de", Some("xn--bcher-kva.de")),
+            ("mail.xn--bcher-kva.de", Some("xn--bcher-kva.de")),
+            ("co.uk", None),
+            ("github.io", None),
+            ("com", None),
+            ("printer.local", None),
+            ("intranet.corp", None),
+            ("10.0.0.1", None),
+            ("[::1]", None),
+            ("", None),
+            ("a b.com", None),
+            ("example.com/path", None),
+        ] {
+            assert_eq!(organisation(domain).as_deref(), expected, "{domain}");
+        }
     }
 
     #[test]

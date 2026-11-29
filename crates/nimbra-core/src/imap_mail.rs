@@ -75,6 +75,11 @@ const RAW_KEPT: usize = 40;
 const RAW_KEPT_BYTES: usize = 64 * 1024 * 1024;
 /// The store record of the index.
 const INDEX: &str = "imap-index";
+/// The index's format (`State::format`): 1 `Entry::authenticity`, and `Entry::dmarc_domain`
+/// read only from the user's own provider's `Authentication-Results` (`mail::Receiver`).
+/// An index kept in an older one is not taken up (`keep_rows_in`): its entries were read by
+/// code that believed what a sender wrote, so each folder is indexed afresh.
+const INDEX_FORMAT: u32 = 1;
 /// What a list row needs: flags, date, the header, and the start of the text for a snippet.
 const ROW_FETCH: &str = "(UID FLAGS INTERNALDATE BODY.PEEK[HEADER] BODY.PEEK[TEXT]<0.2048>)";
 /// What address suggestions need of a message: who it was from and to, and when.
@@ -153,6 +158,21 @@ struct Entry {
     /// (Indexes saved before this was kept still load.)
     #[serde(default)]
     dmarc_domain: Option<String>,
+    /// Whether the sender is vouched for (`mail::authenticity`). Indexes kept before it was
+    /// read are not taken up (`INDEX_FORMAT`).
+    #[serde(default)]
+    authenticity: crate::mail::Authenticity,
+}
+
+impl Entry {
+    /// `Pass` with a `dmarc_domain`, which is only read when DMARC passed for the sender.
+    fn authenticity(&self) -> crate::mail::Authenticity {
+        if self.dmarc_domain.is_some() {
+            crate::mail::Authenticity::Pass
+        } else {
+            self.authenticity
+        }
+    }
 }
 
 /// What is known of one folder.
@@ -179,8 +199,11 @@ struct Indexed {
 }
 
 /// The index and the change feed, kept in the account's store.
-#[derive(Default, Serialize, Deserialize)]
+#[derive(Serialize, Deserialize)]
 struct State {
+    /// The format it was kept in (`INDEX_FORMAT`); 0 for indexes kept before it was.
+    #[serde(default)]
+    format: u32,
     /// By folder name.
     folders: HashMap<String, Indexed>,
     /// The feed's position.
@@ -191,7 +214,35 @@ struct State {
     origins: HashMap<String, Vec<String>>,
 }
 
+impl Default for State {
+    fn default() -> Self {
+        State {
+            format: INDEX_FORMAT,
+            folders: HashMap::new(),
+            seq: 0,
+            log: VecDeque::new(),
+            origins: HashMap::new(),
+        }
+    }
+}
+
 impl State {
+    /// The index kept in the store, as this version takes it up: one in an older format
+    /// (`INDEX_FORMAT`) starts afresh, keeping only where trashed threads came from. Its
+    /// feed moves past every point it gave with an empty log, so a sync point from before
+    /// is expired (`HistoryExpired`) and each mailbox is listed afresh, rather than every
+    /// message indexed again counting as a change.
+    fn taken_up(saved: State) -> State {
+        if saved.format == INDEX_FORMAT {
+            return saved;
+        }
+        State {
+            seq: saved.seq + 1,
+            origins: saved.origins,
+            ..State::default()
+        }
+    }
+
     fn note(&mut self, thread: &str, new_unread_inbox: bool) {
         self.seq += 1;
         self.log
@@ -494,6 +545,11 @@ impl Client {
             }
         }
         unreachable!("the loop returns")
+    }
+
+    /// Whose `Authentication-Results` this account's mail is judged by: its IMAP host's.
+    fn receiver(&self) -> crate::mail::Receiver {
+        crate::mail::Receiver::Imap(self.servers.imap.host.clone())
     }
 
     /// Connects, secures and signs in. A refused token is renewed and tried once more, on a
@@ -819,14 +875,24 @@ impl Client {
                     .first()
                     .or(headers.in_reply_to.as_ref())
                     .unwrap_or(&message_id);
-                let dmarc_domain =
-                    crate::mail::dmarc_domain(&headers.authentication, &headers.from.address);
+                let receiver = self.receiver();
+                let dmarc_domain = crate::mail::dmarc_domain(
+                    &headers.authentication,
+                    &headers.from.address,
+                    &receiver,
+                );
+                let authenticity = crate::mail::authenticity(
+                    &headers.authentication,
+                    &headers.from.address,
+                    &receiver,
+                );
                 rows.push((
                     uid,
                     Entry {
                         thread: thread_id(root),
                         message_id,
                         dmarc_domain,
+                        authenticity,
                         from: headers.from,
                         to: headers.to,
                         cc: headers.cc,
@@ -1635,7 +1701,7 @@ impl Provider for Client {
         if let Some(saved) = store.load::<State>(INDEX) {
             let mut state = self.state.lock().unwrap();
             if state.folders.is_empty() {
-                *state = saved;
+                *state = State::taken_up(saved);
             }
         }
         *self.store.lock().unwrap() = Some(store.clone());
@@ -1853,7 +1919,7 @@ impl Provider for Client {
                 .map_or(0, |k| k.uid_validity);
             let key = message_key(&folder.name, validity, uid);
             let raw = self.raw(&key)?;
-            if let Some(mut message) = crate::mime::message(&raw, &key) {
+            if let Some(mut message) = crate::mime::message(&raw, &key, &self.receiver()) {
                 if message.timestamp_ms == 0 {
                     message.timestamp_ms = entry.timestamp_ms;
                 }
@@ -2051,6 +2117,7 @@ impl Provider for Client {
                 seen: true,
                 flagged: false,
                 dmarc_domain: None,
+                authenticity: Default::default(),
             };
             self.delete_copy(
                 connection,
@@ -2793,11 +2860,15 @@ fn summary(id: &str, copies: &[(&Folder, &Entry)], recipient: bool) -> Summary {
     let brand_domain = latest
         .filter(|_| !recipient)
         .and_then(|m| m.dmarc_domain.clone());
+    let authenticity = latest
+        .filter(|_| !recipient)
+        .map_or_else(Default::default, Entry::authenticity);
     Summary {
         id: id.to_string(),
         sender,
         sender_address,
         brand_domain,
+        authenticity,
         subject: messages
             .first()
             .map(|m| m.subject.clone())
@@ -3376,6 +3447,7 @@ mod tests {
             seen: true,
             flagged: false,
             dmarc_domain: None,
+            authenticity: Default::default(),
         };
         let mut known = Indexed::default();
         for (uid, thread) in [(3, "a"), (7, "b"), (12, "c"), (40, "d")] {
@@ -3729,7 +3801,58 @@ mod tests {
             seen,
             flagged: false,
             dmarc_domain: None,
+            authenticity: Default::default(),
         }
+    }
+
+    #[test]
+    fn an_index_kept_before_its_format_is_indexed_afresh_and_its_feed_expires() {
+        // Kept by a version that read `dmarc_domain` from whatever header came first, which
+        // a sender can write: it must not stand for a pass.
+        let mut forged = entry("<a@x>", "t1", 1, true);
+        forged.dmarc_domain = Some("paypal.com".into());
+        let mut old = State::default();
+        old.folders.insert(
+            "INBOX".into(),
+            Indexed {
+                messages: BTreeMap::from([(1, forged)]),
+                ..Default::default()
+            },
+        );
+        old.note("t1", false);
+        old.origins.insert("t2".into(), vec!["INBOX".into()]);
+        let mut kept = serde_json::to_value(&old).unwrap();
+        kept.as_object_mut().unwrap().remove("format");
+        let store = Arc::new(crate::store::Store::temp());
+        store.save(INDEX, &kept).unwrap();
+
+        let client = offline_client();
+        client.keep_rows_in(&store);
+        {
+            let state = client.state.lock().unwrap();
+            assert_eq!(state.format, INDEX_FORMAT);
+            assert!(state.folders.is_empty(), "entries are read again");
+            assert_eq!(
+                state.origins["t2"],
+                ["INBOX"],
+                "trashed threads still go back"
+            );
+        }
+        for point in ["0", "1"] {
+            assert!(
+                client.history(point).unwrap_err().is::<HistoryExpired>(),
+                "{point}"
+            );
+        }
+
+        // One in the current format is taken up as it is.
+        store.save(INDEX, &old).unwrap();
+        let client = offline_client();
+        client.keep_rows_in(&store);
+        let state = client.state.lock().unwrap();
+        let entry = &state.folders["INBOX"].messages[&1];
+        assert_eq!(entry.authenticity(), crate::mail::Authenticity::Pass);
+        assert_eq!(state.seq, 1);
     }
 
     #[test]

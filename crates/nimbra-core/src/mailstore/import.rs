@@ -37,6 +37,7 @@ fn summary_of(row: &Row) -> Option<Summary> {
         sender: row.sender.clone(),
         sender_address: row.sender_address.clone(),
         brand_domain: row.brand_domain.clone(),
+        authenticity: row.authenticity,
         subject: row.subject.clone(),
         snippet: row.snippet.clone(),
         timestamp_ms: row.timestamp_ms,
@@ -110,6 +111,7 @@ pub(super) fn once(store: &Store, db: &MailStore) -> Result<()> {
                             summary.sender = known.summary.sender;
                             summary.sender_address = known.summary.sender_address;
                             summary.brand_domain = known.summary.brand_domain;
+                            summary.authenticity = known.summary.authenticity;
                             put_thread(tx, &summary, named)?
                         }
                         None => put_thread(tx, &summary, named)?,

@@ -1094,10 +1094,10 @@ impl Client {
         }
     }
 
-    /// Search with IMAP SEARCH: words in the text, and from:, to:, subject:, is:unread,
-    /// is:starred as Gmail has them. Gmail's own words (`label:`, `category:`) are left out;
-    /// a search of nothing else finds nothing here. Gmail's servers (an app password) are
-    /// given the words as typed, all of its search with them (`gmail_search`).
+    /// Search with IMAP SEARCH: words in the text, and from:, to:, with:, subject:,
+    /// is:unread, is:starred as Gmail has them. Gmail's own words (`label:`, `category:`)
+    /// are left out; a search of nothing else finds nothing here. Gmail's servers (an app
+    /// password) are given the words as typed, all of its search with them (`gmail_search`).
     fn search(&self, connection: &mut Connection, query: &str) -> Result<Vec<Summary>> {
         let Some(criteria) = self.criteria(query)? else {
             return Ok(Vec::new());
@@ -1688,6 +1688,15 @@ impl Provider for Client {
         ))
     }
 
+    /// A Microsoft account's own photo in Microsoft Graph (`graph::my_photo`); an account
+    /// that signs in with a password has none Nimbra can see. Blocking (network).
+    fn profile_photo(&self) -> Result<crate::mail::Photo> {
+        match &self.credential {
+            Credential::Microsoft(tokens) => crate::graph::my_photo(tokens.as_ref()),
+            Credential::Password(_) => Ok(crate::mail::Photo::NoPhoto),
+        }
+    }
+
     fn writes(&self) -> u64 {
         self.writes.load(Ordering::Relaxed)
     }
@@ -1898,6 +1907,13 @@ impl Provider for Client {
             bail!("unexpected thread id");
         }
         let copies = self.with(true, |connection| self.copies(connection, id))?;
+        // The account's own copies: any copy of them is in Sent or Drafts (Gmail's
+        // `[Gmail]/Sent Mail` too, as a message is in every mailbox it is labelled with).
+        let own: HashSet<String> = copies
+            .iter()
+            .filter(|(folder, ..)| matches!(folder.role, Role::Sent | Role::Drafts))
+            .map(|(_, _, entry)| entry.message_id.clone())
+            .collect();
         // One copy of each message: not the one in Trash when there is another.
         let mut chosen: BTreeMap<String, (Folder, u32, Entry)> = BTreeMap::new();
         for copy in copies {
@@ -1923,6 +1939,7 @@ impl Provider for Client {
                 if message.timestamp_ms == 0 {
                     message.timestamp_ms = entry.timestamp_ms;
                 }
+                message.own_copy = own.contains(&entry.message_id);
                 messages.push(message);
             }
         }
@@ -3016,9 +3033,10 @@ fn quote(text: &str) -> Result<String> {
 }
 
 /// IMAP SEARCH criteria from the words typed, all of which must match: from:, to:, cc:,
-/// bcc:, subject:, is:unread, is:read, is:starred, has:attachment, newer_than: and
-/// older_than: (as Gmail's: 7d, 2w, 3m, 1y), and plain words (in the text). Words only
-/// Gmail has (`gmail_only`) are left out; `None` when nothing else was typed.
+/// bcc:, with: (From, To or Cc), subject:, is:unread, is:read, is:starred, has:attachment,
+/// newer_than: and older_than: (as Gmail's: 7d, 2w, 3m, 1y), and plain words (in the
+/// text). Words only Gmail has (`gmail_only`) are left out; `None` when nothing else was
+/// typed.
 fn search_criteria(query: &str) -> Result<Option<String>> {
     search_criteria_on(query, chrono::Local::now().date_naive())
 }
@@ -3045,7 +3063,10 @@ fn gmail_search(query: &str) -> Result<String> {
     if query.is_empty() || query.len() > 500 {
         bail!("Type something to search for.");
     }
-    Ok(format!("X-GM-RAW {}", quote(&query)?))
+    Ok(format!(
+        "X-GM-RAW {}",
+        quote(&crate::mail::gmail_query(&query)?)?
+    ))
 }
 
 /// Gmail's search words that IMAP has nothing for: its labels, categories and mailboxes,
@@ -3069,6 +3090,12 @@ fn search_criteria_on(query: &str, today: chrono::NaiveDate) -> Result<Option<St
     }
     let mut parts = Vec::new();
     for word in query.split_whitespace() {
+        // From, To or Cc: IMAP's OR takes two keys, so two of them nest.
+        if let Some(address) = crate::mail::with_address(word) {
+            let address = quote(address?)?;
+            parts.push(format!("OR OR FROM {address} TO {address} CC {address}"));
+            continue;
+        }
         let (key, value) = word.split_once(':').unwrap_or(("", word));
         let value = value.trim_matches('"');
         let key = key.to_ascii_lowercase();
@@ -3607,6 +3634,63 @@ mod tests {
     }
 
     #[test]
+    fn with_is_from_to_or_cc_on_imap() {
+        assert_eq!(
+            search_criteria("with:ana@example.com").unwrap().as_deref(),
+            Some("OR OR FROM \"ana@example.com\" TO \"ana@example.com\" CC \"ana@example.com\"")
+        );
+    }
+
+    #[test]
+    fn with_joins_the_other_words_on_imap() {
+        let today = chrono::NaiveDate::from_ymd_opt(2026, 11, 27).unwrap();
+        assert_eq!(
+            search_criteria_on(
+                "invoice With:ana@example.com is:unread newer_than:7d",
+                today
+            )
+            .unwrap()
+            .as_deref(),
+            Some(
+                "TEXT \"invoice\" \
+                 OR OR FROM \"ana@example.com\" TO \"ana@example.com\" CC \"ana@example.com\" \
+                 UNSEEN SINCE 20-Nov-2026"
+            )
+        );
+    }
+
+    #[test]
+    fn with_refuses_what_is_not_an_address_on_imap() {
+        for hostile in [
+            "with:ana",
+            "with:ana@example.com\")",
+            "with:\"ana@example.com\\\" OR ALL\"",
+            "with:a\"@example.com",
+        ] {
+            assert!(search_criteria(hostile).is_err(), "{hostile:?}");
+        }
+    }
+
+    #[test]
+    fn with_cannot_carry_a_command_on_imap() {
+        let typed = search_criteria("with:ana@example.com\r\nA1 DELETE INBOX")
+            .unwrap()
+            .unwrap();
+        assert!(
+            typed.ends_with("CC \"ana@example.com\" TEXT \"A1\" TEXT \"DELETE\" TEXT \"INBOX\"")
+        );
+    }
+
+    #[test]
+    fn gmail_over_imap_turns_with_into_gmail_words() {
+        assert_eq!(
+            gmail_search("with:ana@example.com label:work").unwrap(),
+            "X-GM-RAW \"{from:ana@example.com to:ana@example.com cc:ana@example.com} label:work\""
+        );
+        assert!(gmail_search("with:a}OR{@example.com").is_err());
+    }
+
+    #[test]
     fn gmail_only_words_are_left_out() {
         let today = chrono::NaiveDate::from_ymd_opt(2026, 11, 28).unwrap();
         let criteria = |q| search_criteria_on(q, today).unwrap();
@@ -4056,6 +4140,12 @@ mod live {
         let messages = c.thread(&trip.id).unwrap();
         assert_eq!(messages.len(), 3);
         assert_eq!(messages[0].message_id, "<1@x>");
+        // The reply in Sent is the account's own copy; what arrived in INBOX is not.
+        let own: Vec<(&str, bool)> = messages
+            .iter()
+            .map(|m| (m.message_id.as_str(), m.own_copy))
+            .collect();
+        assert_eq!(own, [("<1@x>", false), ("<2@x>", false), ("<3@x>", true)]);
 
         // The feed sees a new unread message arriving.
         let changes = c.history(&start).unwrap();

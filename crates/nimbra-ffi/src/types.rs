@@ -2,7 +2,9 @@
 //! Ids (accounts, threads, messages, drafts, labels) are the engine's or the provider's,
 //! and only ever handed back to the engine they came from.
 
-use nimbra_core::{avatars, discover, listing, mail, rich, scheduled, servers, settings, snooze};
+use nimbra_core::{
+    accounts, avatars, discover, listing, mail, rich, scheduled, servers, settings, snooze,
+};
 
 // ------------------------------------------------------------------ setup
 
@@ -314,6 +316,11 @@ pub struct MailMessage {
     /// Whether the receiving server vouches for the sender, for `Engine::sender_picture`.
     /// `unknown` for a message kept before it was read, until its thread is read again.
     pub authenticity: Authenticity,
+    /// The account's own copy of what the user wrote (Gmail's `SENT` or `DRAFT` label, or a
+    /// copy in the IMAP Sent or Drafts mailbox): pass `MailHeld.ownCopy` to
+    /// `Engine::own_picture` for it, else `received` with `authenticity`. False when not
+    /// known (a message kept before it was read, until its thread is read again).
+    pub own_copy: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, uniffi::Record)]
@@ -742,16 +749,22 @@ impl AvatarSource {
     }
 }
 
+impl From<rich::ImageKind> for ImageKind {
+    fn from(kind: rich::ImageKind) -> Self {
+        match kind {
+            rich::ImageKind::Png => ImageKind::Png,
+            rich::ImageKind::Jpeg => ImageKind::Jpeg,
+            rich::ImageKind::Gif => ImageKind::Gif,
+            rich::ImageKind::Webp => ImageKind::Webp,
+        }
+    }
+}
+
 impl From<avatars::Picture> for SenderPicture {
     fn from(picture: avatars::Picture) -> Self {
         SenderPicture {
             bytes: picture.bytes,
-            kind: match picture.kind {
-                rich::ImageKind::Png => ImageKind::Png,
-                rich::ImageKind::Jpeg => ImageKind::Jpeg,
-                rich::ImageKind::Gif => ImageKind::Gif,
-                rich::ImageKind::Webp => ImageKind::Webp,
-            },
+            kind: picture.kind.into(),
             source: picture.source.into(),
         }
     }
@@ -767,6 +780,35 @@ impl From<&SenderPictureRequest> for avatars::AvatarRequest {
     }
 }
 
+/// How mail from one of the user's own addresses is held (`Engine::own_picture`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
+pub enum MailHeld {
+    /// The account's own copy of what the user wrote: Sent, Drafts, the outbox or send
+    /// later. Nothing is checked.
+    OwnCopy,
+    /// Mail that arrived (the Inbox and every other mailbox), with its `authenticity`: the
+    /// picture shows only on `pass`.
+    Received { authenticity: Authenticity },
+}
+
+impl From<MailHeld> for accounts::Held {
+    fn from(held: MailHeld) -> Self {
+        match held {
+            MailHeld::OwnCopy => accounts::Held::OwnCopy,
+            MailHeld::Received { authenticity } => accounts::Held::Received(authenticity.into()),
+        }
+    }
+}
+
+/// The picture of one of the user's own accounts, for their own mail (`Engine::own_picture`).
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct OwnPicture {
+    /// Whose: the account the address is for.
+    pub account_id: String,
+    pub bytes: Vec<u8>,
+    pub kind: ImageKind,
+}
+
 /// What the provider answered about an account's profile photo (`Engine::account_photo`).
 #[derive(Clone, Debug, PartialEq, uniffi::Enum)]
 pub enum AccountPhoto {
@@ -775,7 +817,8 @@ pub enum AccountPhoto {
     /// What Google gives every app, which may be a letter it drew rather than a photo: it
     /// could not be told apart.
     Unchecked { bytes: Vec<u8> },
-    /// The account has none that Nimbra can see (always so for IMAP and Microsoft).
+    /// The account has none that Nimbra can see (always so for an account that signs in
+    /// with a password, unless Gravatar has one).
     NoPhoto,
     /// The sign-in does not include the profile (signed in before Nimbra asked for it):
     /// signing in again adds it.
@@ -965,6 +1008,7 @@ impl MailMessage {
                 .collect(),
             unsubscribe: header.unsubscribe.clone(),
             authenticity: header.authenticity.into(),
+            own_copy: header.own_copy,
         }
     }
 }
@@ -1108,6 +1152,7 @@ impl From<&mail::Message> for MailMessage {
                 .collect(),
             unsubscribe: message.unsubscribe.clone(),
             authenticity: message.authenticity.into(),
+            own_copy: message.own_copy,
         }
     }
 }

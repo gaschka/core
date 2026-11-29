@@ -4,6 +4,8 @@ Changes to the mail engine (the `nimbra-core` crate) and its Swift API (the `Nim
 
 ## [Unreleased]
 
+## [0.1.14] - 2026-11-29
+
 ### Breaking
 - Swift: `saveDraft` answers a `SavedDraft` (`id`, `messageId`, `threadId`) rather than the draft's id alone, and `DraftMessage` has a new field `threadId`: code that builds it with its initializer passes it too (`""` where it is not known). In the crate, `Provider::save_draft` and `keep_as_draft` return a `mail::SavedDraft`, `mail::Draft` has a new field `thread_id`, and `Provider` a new method `draft`, which every provider implements.
 

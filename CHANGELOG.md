@@ -4,6 +4,8 @@ Changes to the mail engine (the `nimbra-core` crate) and its Swift API (the `Nim
 
 ## [Unreleased]
 
+## [0.1.17] - 2026-11-30
+
 ### Changed
 - **Gmail's rate limit, gentler.** When Gmail says how long to wait (`Retry-After`), the request waits that long (up to 20 s a try) and the background fill stays out that long (up to a minute). For the first minute of an account's session the background fill goes at most 60 units a second, so the start (the list, sync and the fill at once) stays under Gmail's per-minute limit.
 

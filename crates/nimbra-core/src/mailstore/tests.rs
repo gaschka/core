@@ -366,12 +366,14 @@ fn the_fill_stops_at_its_window_and_goes_on_when_it_grows() {
     let db = MailStore::temp();
     let now = now_ms();
     let fake = Fake::new("me@example.com");
-    // One thread a week, two years back.
+    // One thread a week, two years back, half a day off the week's boundary: the window's
+    // edges (91, 182 and 365 days) fall on whole weeks, and a thread right on one would be
+    // kept or not by whether the store reads the clock in the same millisecond as the test.
     for n in 0..104 {
         fake.add(Fake::thread(
             &format!("w{n}"),
             &["INBOX"],
-            now - n * 7 * DAY,
+            now - n * 7 * DAY - DAY / 2,
         ));
     }
     db.set_window(Window::ThreeMonths).unwrap();

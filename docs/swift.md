@@ -106,9 +106,12 @@ personal mail provider's). `apple` and `business` are on by default; `apple` giv
 Apple Contacts on. Gravatar is sent a SHA-256 hash of the sender's address, which is
 easy to reverse for an address someone already knows, and the reader's IP address; a site icon shows the
 sender's site the reader's IP address. Say so beside their switches. Pass the row's or message's
-`authenticity`: every source is asked only on `pass`, so a contact's photo never shows on unverified mail. Pictures arrive as
+`authenticity`: `business` is asked only on `pass`, the others unless it is `fail` (a domain with no DMARC policy can never pass), so a forged message never wears the real sender's face. The brand logo is looked up on the sender's own domain, then its organisation's. Pictures arrive as
 bitmaps (`SenderPicture.kind`, an SVG already drawn into a PNG of the size asked) and are kept on the device for
 every account, so ask by the size drawn in pixels.
+
+How they are asked is in `Preferences`: with `secureDns` (on by default) the DNS behind pictures is asked of
+1.1.1.1 over HTTPS, so the network's resolver does not see which senders are looked up.
 
 To fill a list without waiting: show initials, call `cachedSenderPictures` for the visible rows (no network),
 then `senderPicture` for the misses, a few at a time (at most 4 at once) and once per address. A `nil` from

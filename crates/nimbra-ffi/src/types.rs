@@ -648,6 +648,8 @@ pub struct Preferences {
     pub subject_own_line: bool,
     /// The size of mail text in the reader.
     pub text_size: TextSize,
+    /// Picture lookups ask 1.1.1.1 over HTTPS.
+    pub secure_dns: bool,
 }
 
 /// The size of mail text in the reader, from smallest to largest. The Mac draws them at
@@ -678,7 +680,7 @@ pub enum Authenticity {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, uniffi::Enum)]
 pub enum AvatarSourceId {
     /// The thumbnail of a card with the address in Apple Contacts
-    /// (`Engine::set_system_contacts`), for mail that passed DMARC. Read on the device
+    /// (`Engine::set_system_contacts`), for mail that did not fail DMARC. Read on the device
     /// only. On by default; gives nothing until the user turns Apple Contacts on.
     Apple,
     /// The BIMI logo of the sender's domain, for mail that passed DMARC. On by default.
@@ -1394,6 +1396,7 @@ impl From<&settings::Settings> for Preferences {
             newest_first: settings.newest_first,
             subject_own_line: settings.subject_own_line,
             text_size: settings.reader_text.into(),
+            secure_dns: settings.secure_dns,
         }
     }
 }
@@ -1414,6 +1417,7 @@ impl Preferences {
         settings.newest_first = self.newest_first;
         settings.subject_own_line = self.subject_own_line;
         settings.reader_text = self.text_size.into();
+        settings.secure_dns = self.secure_dns;
     }
 }
 

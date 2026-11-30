@@ -94,7 +94,7 @@ fn fetch(
         return Ok(Answer::Missing);
     };
     let origin = url.origin();
-    let agent = agent();
+    let agent = agent()?;
     for _ in 0..=MAX_REDIRECTS {
         let mut request = agent.get(routed(&url).as_str()).set("Accept", accept);
         if let Some(token) = bearer.filter(|_| url.origin() == origin) {
@@ -182,16 +182,23 @@ fn refused(transport: &ureq::Transport) -> bool {
     false
 }
 
+/// With names looked up at 1.1.1.1 or the system's resolver, as set (`private_net::Route`),
+/// and only public addresses connected to.
 #[cfg(not(test))]
-fn agent() -> ureq::Agent {
-    ureq::AgentBuilder::new()
+fn agent() -> Result<ureq::Agent> {
+    let route = crate::private_net::route();
+    let builder = ureq::AgentBuilder::new()
         .redirects(0)
         .https_only(true)
-        .resolver(crate::rich::public_addresses)
         .timeout_connect(CONNECT_TIMEOUT)
         .timeout(TIMEOUT)
-        .user_agent("Nimbra")
-        .build()
+        .user_agent("Nimbra");
+    let builder = if route.secure_dns {
+        builder.resolver(crate::private_net::doh_addresses)
+    } else {
+        builder.resolver(crate::rich::public_addresses)
+    };
+    Ok(builder.build())
 }
 
 #[cfg(not(test))]
@@ -220,8 +227,8 @@ fn port_of(host: &str) -> Option<u16> {
 }
 
 #[cfg(test)]
-fn agent() -> ureq::Agent {
-    ureq::AgentBuilder::new()
+fn agent() -> Result<ureq::Agent> {
+    Ok(ureq::AgentBuilder::new()
         .redirects(0)
         .resolver(|netloc: &str| {
             let host = netloc.rsplit_once(':').map_or(netloc, |(host, _)| host);
@@ -235,7 +242,7 @@ fn agent() -> ureq::Agent {
         })
         .timeout_connect(CONNECT_TIMEOUT)
         .timeout(TIMEOUT)
-        .build()
+        .build())
 }
 
 #[cfg(test)]

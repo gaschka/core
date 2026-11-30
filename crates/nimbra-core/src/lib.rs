@@ -58,6 +58,7 @@ pub mod notifying;
 pub mod oauth;
 pub mod outbox;
 pub mod paths;
+pub mod private_net;
 pub mod quota;
 pub mod rich;
 pub mod scheduled;

@@ -7,7 +7,7 @@ Changes to the mail engine (the `nimbra-core` crate) and its Swift API (the `Nim
 ## [0.1.16] - 2026-11-30
 
 ### Breaking
-- Swift: `Preferences` has new fields `notificationPictures` and `secureDns` (`Bool`): code that builds it with its initializer passes them too. In the crate, `Settings` has new fields `notification_pictures` and `secure_dns`, both on by default. Thanks, [slukedev](https://github.com/slukedev).
+- Swift: `Preferences` has a new field `secureDns` (`Bool`): code that builds it with its initializer passes it too (`true`, the default). In the crate, `Settings` has new fields `notification_pictures` and `secure_dns`, both on by default. Thanks, [slukedev](https://github.com/slukedev).
 
 ### Added
 - Encrypted DNS for sender pictures (`Settings::secure_dns`, on by default): BIMI records and the addresses of picture downloads are looked up at 1.1.1.1 over HTTPS rather than the network's resolver (`private_net`, applied by `settings::load` and `settings::save`). Thanks, [slukedev](https://github.com/slukedev).
